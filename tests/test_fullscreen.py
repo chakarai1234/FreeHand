@@ -5,7 +5,7 @@ import re
 
 import pytest
 
-from fakes import FakeResponses, say
+from fakes import FakeResponses, call, say
 from freehand import session
 from pty_driver import Pty, environment
 
@@ -106,6 +106,43 @@ def test_a_task_after_freehand_is_the_first_message(tmp_path, isolated_home):
         srv.close()
     sent = srv.requests[0]["input"][0]["content"][0]["text"]
     assert sent.endswith("fix the failing test") and srv.requests[0]["reasoning"]["effort"] == "low"
+
+
+def test_diff_pick_opens_full_screen_picker_cancels_and_inspects_selected_file(tmp_path, isolated_home):
+    work = tmp_path / "work"
+    work.mkdir()
+    cmd = (
+        "python3 -c 'import pathlib; "
+        "pathlib.Path(\"00-big.txt\").write_text(\"\".join(f\"line {i}\\n\" for i in range(450))); "
+        "pathlib.Path(\"target.md\").write_text(\"picked from full screen\\n\")'"
+    )
+    srv = FakeResponses([[call("bash", 1, command=cmd)], [say("Done.")]])
+    session.save_setting("api_base", srv.url)
+    session.set_trust(work, True)
+    term = Pty([], work, environment(tmp_path, isolated_home, OPENAI_API_KEY="sk-test"), cols=100, rows=30)
+    try:
+        term.wait_for("Ask anything")
+        term.send("touch two files\r")
+        term.wait_for("Worked for")
+        term.send("/diff --pick\r")
+        term.wait_for("Changed files")
+        term.wait_for("target.md")
+        term.wait_for("esc cancel")
+        term.send("\x1b")                                   # cancel leaves no diff printed
+        term.wait_for("Ask anything")
+        assert "+picked from full screen" not in term.text
+        term.send("/diff --pick\r")
+        term.wait_for("00-big.txt")
+        term.send("target\r")                               # filter to target.md and inspect its diff
+        term.wait_for("+picked from full screen")
+        term.wait_for("Ask anything")
+        term.send("\x04")
+        assert term.wait_exit() == 0 and "Traceback" not in term.text
+        assert term.mode(1049) is False and term.mode(7) is True
+    finally:
+        term.close()
+        srv.close()
+    assert (work / "target.md").read_text() == "picked from full screen\n"
 
 
 @pytest.mark.parametrize("argv, rest, first", [

@@ -687,6 +687,172 @@ def test_diff_shows_what_the_files_changed_since_the_last_message(tmp_path):
     assert (work / "main.py").read_text() == "print('hello')\nprint('bye')\n"         # looking changes nothing
 
 
+@pytest.mark.parametrize("arg, expected", [
+    ("", (False, False, "")),
+    ("all", (True, False, "")),
+    ("notes.md", (False, False, "notes.md")),
+    ("my notes.md", (False, False, "my notes.md")),
+    ("all notes.md", (True, False, "notes.md")),
+    ("all my notes.md", (True, False, "my notes.md")),
+    ("all all", (True, False, "all")),
+    ("all_tests.py", (False, False, "all_tests.py")),
+    ("--picked.py", (False, False, "--picked.py")),
+    ("--pick", (False, True, "")),
+    ("all --pick", (True, True, "")),
+    ("--pick all", (True, True, "")),
+    ("--pick src/my dir", (False, True, "src/my dir")),
+    ("all --pick src/my dir", (True, True, "src/my dir")),
+    ("--pick all src/my dir", (True, True, "src/my dir")),
+    ("-- --pick", (False, False, "--pick")),
+    ("-- all", (False, False, "all")),
+])
+def test_parse_diff_arg_handles_all_pick_and_paths_with_spaces(arg, expected):
+    assert ui.parse_diff_arg(arg) == expected
+
+
+def test_diff_picker_rows_and_truncation_hint():
+    files = [("M", "main.py", "3", "1"), ("A", "notes.md", "5", "0"), ("D", "old.txt", "0", "2"),
+             ("A", "logo.png", "-", "-"), ("A", "empty.txt", "0", "0")]
+    assert ui.diff_picker_rows(files) == [
+        ("main.py", "M · +3 −1"),
+        ("notes.md", "A · +5"),
+        ("old.txt", "D · −2"),
+        ("logo.png", "A · binary"),
+        ("empty.txt", "A"),
+    ]
+    long_patch = "diff --git a/big.txt b/big.txt\n@@ -0,0 +1,450 @@\n" + "".join(f"+line {i}\n" for i in range(450))
+    theme = style.rich_theme(DARK)
+    buf = io.StringIO()
+    Console(file=buf, force_terminal=False, width=120, theme=theme).print(
+        ui.diff_view([("A", "big.txt", "450", "0"), ("A", "tail.md", "1", "0")], long_patch, "since last", 116))
+    assert "/diff --pick chooses a file, or /diff PATH" in buf.getvalue()
+    buf = io.StringIO()
+    Console(file=buf, force_terminal=False, width=120, theme=theme).print(
+        ui.diff_view([("A", "big.txt", "450", "0"), ("A", "tail.md", "1", "0")], long_patch, "since first", 116,
+                     every=True))
+    assert "/diff all --pick chooses a file, or /diff all PATH" in buf.getvalue()
+    buf = io.StringIO()
+    Console(file=buf, force_terminal=False, width=120, theme=theme).print(
+        ui.diff_view([("A", "big.txt", "450", "0")], long_patch, "since last", 116))
+    assert "more lines" in buf.getvalue() and "--pick" not in buf.getvalue()
+
+
+def test_diff_pick_selects_one_file_cancels_cleanly_and_supports_all_and_folder(tmp_path):
+    work = tmp_path / "work"
+    work.mkdir()
+    big_cmd = (
+        "python3 -c 'import pathlib; "
+        "pathlib.Path(\"00-big.txt\").write_text(\"\".join(f\"row {i}\\n\" for i in range(450))); "
+        "pathlib.Path(\"sub\").mkdir(exist_ok=True); "
+        "pathlib.Path(\"sub/pick [1].md\").write_text(\"chosen target\\n\")'"
+    )
+    srv = FakeResponses([
+        [call("bash", 1, command="echo first > turn1.txt")], [say("First.")],
+        [call("bash", 2, command=big_cmd)], [say("Second.")],
+    ])
+    try:
+        session.save_setting("api_base", srv.url)
+        drv = Session(session.create(work, interactive=True), work)
+        drv.back()
+        drv.send("/diff --pick\r")
+        said(drv, "Nothing to compare with yet")
+        drv.back()
+        drv.turn("first turn")
+        drv.turn("many lines")
+        # Default /diff truncates before sub/pick [1].md and points to /diff --pick.
+        drv.send("/diff\r")
+        said(drv, "/diff --pick chooses a file, or /diff PATH")
+        assert "+chosen target" not in drv.out
+        drv.back()
+        # Cancel /diff --pick with Esc: prints no diff and changes nothing.
+        before_cancel = drv.out
+        drv.send("/diff --pick\r")
+        drv.asked("Changed files")
+        drv.send("\x1b")
+        drv.back()
+        assert "chosen target" not in drv.out[len(before_cancel):]
+        assert "row 0" not in drv.out[len(before_cancel):]
+        # Pick the file hidden past DIFF_LINES by filtering its path (including literal brackets).
+        drv.send("/diff --pick\r")
+        drv.asked("Changed files")
+        drv.send("pick [1]\r")
+        said(drv, "+chosen target")
+        picked_section = drv.out.rsplit("› /diff --pick", 1)[1]
+        assert "1 file changed since your last message, “many lines”" in picked_section
+        assert "00-big.txt" not in picked_section
+        drv.back()
+        # /diff all --pick and /diff --pick all both reach files changed in earlier turns.
+        drv.send("/diff all --pick\r")
+        drv.asked("Changed files")
+        drv.send("turn1\r")
+        said(drv, "+first")
+        all_section = drv.out.rsplit("› /diff all --pick", 1)[1]
+        assert "1 file changed since your first message, “first turn”" in all_section
+        drv.back()
+        drv.send("/diff --pick all\r")
+        drv.asked("Changed files")
+        drv.send("no-such-file\r")                            # Enter with no matches cancels cleanly
+        drv.back()
+        assert "turn1.txt" not in drv.out.rsplit("› /diff --pick all", 1)[1]
+        # /diff --pick PATH narrows the picker to that folder (and reports no changes when empty).
+        drv.send("/diff --pick sub\r")
+        drv.asked("Changed files")
+        drv.send("\r")
+        drv.back()
+        assert drv.out.count("+chosen target") == 2
+        drv.send("/diff --pick nonexistent\r")
+        said(drv, "No file changes since your last message, “many lines” "
+                  "(/diff all: the whole session) in nonexistent.")
+        drv.back()
+        drv.quit()
+    finally:
+        srv.close()
+    assert (work / "sub" / "pick [1].md").read_text() == "chosen target\n"
+
+
+def test_diff_pick_falls_back_to_file_list_outside_interactive_terminal(tmp_path, monkeypatch):
+    work = tmp_path / "work"
+    work.mkdir()
+    (work / "main.py").write_text("print('hi')\n")
+    d = session.create(work, interactive=True)
+    buf = io.StringIO()
+    app = ui.Interactive(d, work, console=Console(file=buf, force_terminal=False, width=80))
+    app.snaps.checkpoint("first edit")
+    (work / "main.py").write_text("print('hello')\n")
+    (work / "notes.md").write_text("note\n")
+    app.snaps.checkpoint("second edit")
+    (work / "extra.py").write_text("x = 1\n")
+
+    def boom(*args, **kwargs):
+        raise AssertionError("picker must not run outside an interactive terminal")
+
+    monkeypatch.setattr(tui, "select", boom)
+    assert app.can_pick() is False
+    app.diff("--pick")
+    out = buf.getvalue()
+    assert "1 file changed since your last message, “second edit”" in out
+    assert "extra.py" in out and "+1" in out and "+x = 1" not in out
+    assert "use /diff PATH to inspect one file." in out
+
+    buf.truncate(0)
+    buf.seek(0)
+    app.diff("all --pick")
+    out_all = buf.getvalue()
+    assert "3 files changed since your first message, “first edit”" in out_all
+    assert "main.py" in out_all and "notes.md" in out_all and "extra.py" in out_all
+    assert "use /diff all PATH to inspect one file." in out_all
+
+    # Inline mode with piped stdout (PlainTextOutput) also falls back instead of launching a picker.
+    buf.truncate(0)
+    buf.seek(0)
+    with create_pipe_input() as inp:
+        piped = ui.Interactive(d, work, console=Console(file=buf, force_terminal=False, width=80),
+                               pt_input=inp, pt_output=PlainTextOutput(io.StringIO()))
+        assert piped.can_pick() is False
+        piped.diff("--pick")
+    assert "extra.py" in buf.getvalue() and "use /diff PATH to inspect one file." in buf.getvalue()
+
+
 def test_copy_puts_the_models_last_reply_on_the_clipboard(tmp_path, monkeypatch):
     copied = []
     monkeypatch.setattr(tui, "copy_to_clipboard", lambda text, output: copied.append(text))   # not the real one

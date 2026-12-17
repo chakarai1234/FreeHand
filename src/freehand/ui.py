@@ -51,7 +51,7 @@ EFFORTS = ("low", "medium", "high", "xhigh", "max")      # offered for a model w
 # the commands as /help groups them; the `/` menu lists them in this order
 COMMAND_GROUPS = [
     ("Conversation", {
-        "/diff": "file changes since your last message (/diff all: since the first; /diff PATH: one file)",
+        "/diff": "file changes since your last message (/diff all: since the first; --pick: choose a file; PATH: one)",
         "/undo": "put the files back as they were before your last message",
         "/copy": "copy the model's last reply (/copy 2: the one before it; /copy code: a code block in it)",
         "/fork": "copy this conversation into a new session and go on there (also /branch)",
@@ -2091,6 +2091,15 @@ class Interactive:
         if key in self.overrides:                       # picked since --model/--effort: /new keeps the pick
             self.overrides[key] = value
 
+    def can_pick(self) -> bool:
+        """Whether the terminal picker can run here (full screen, or inline with an interactive input and output)."""
+        if self.log is not None:
+            return True
+        if self.pt_input is None or self.pt_output is None:
+            return False
+        out = getattr(self.pt_output, "stdout", None)
+        return out is None or bool(getattr(out, "isatty", lambda: False)())
+
     def select(self, title: str, rows: list[tuple[str, str]], initial: int = 0, subtitle: str = "",
                filterable: bool = True, **more: Any) -> Any:
         self.asking = title
@@ -2860,8 +2869,9 @@ class Interactive:
 
     def diff(self, arg: str = "") -> None:
         """What the files changed since the last message (/diff all: since the first one this session still has a
-        checkpoint for): which files, by how much, and the diff itself; the first line says which range it is. It
-        reads the checkpoints /undo goes back to and changes nothing."""
+        checkpoint for; /diff --pick: choose one changed file to inspect): which files, by how much, and the diff
+        itself; the first line says which range it is. It reads the checkpoints /undo goes back to and changes
+        nothing."""
         self._wait_snapshot()
         if self.snaps.disabled:
             self.say(self.snaps.disabled.replace("undo is off", "there are no file checkpoints"), "warn")
@@ -2870,23 +2880,53 @@ class Interactive:
         if not entries:
             self.say("Nothing to compare with yet: the files are recorded when you send a message.", "dim")
             return
-        every = arg == "all" or arg.startswith("all ")
-        path = arg[3:].strip() if every else arg
+        every, pick, path = parse_diff_arg(arg)
         base = entries[0] if every else entries[-1]
+        which = "your first message" if every and len(entries) > 1 else "your last message"
+        since = f"since {which}, “{tui.fit(label_text(base), 50)}”"
+        if not every and len(entries) > 1:
+            since += " (/diff all: the whole session)"
+        if pick:
+            try:
+                with self.snap_lock:
+                    files, to = changed_files(self.snaps, base["commit"], path)
+            except SnapshotError as exc:
+                self.say(f"Could not compare the files: {exc}", "err")
+                return
+            if not files:
+                self.say(f"No file changes {since}" + (f" in {path}." if path else "."), "dim")
+                return
+            if not self.can_pick():
+                self.renderer.info(Deferred(
+                    lambda: diff_files_view(files, since, self.c.width - 4, every=every, path=path)))
+                return
+            choice = self.select("Changed files", diff_picker_rows(files),
+                                 subtitle=diff_summary_line(files, since, path))
+            if choice is None:
+                return
+            chosen = files[choice][1]
+            try:
+                with self.snap_lock:
+                    # Reuse the snapshot commit from the picker list so concurrent edits cannot mismatch the choice.
+                    files, text = file_changes(self.snaps, base["commit"], to=to, paths=[chosen])
+            except SnapshotError as exc:
+                self.say(f"Could not compare the files: {exc}", "err")
+                return
+            if not files:
+                self.say(f"No file changes {since} in {chosen}.", "dim")
+                return
+            self.renderer.info(Deferred(lambda: diff_view(files, text, since, self.c.width - 4, every=every)))
+            return
         try:
             with self.snap_lock:
                 files, text = file_changes(self.snaps, base["commit"], path)
         except SnapshotError as exc:
             self.say(f"Could not compare the files: {exc}", "err")
             return
-        which = "your first message" if every and len(entries) > 1 else "your last message"
-        since = f"since {which}, “{tui.fit(label_text(base), 50)}”"
-        if not every and len(entries) > 1:
-            since += " (/diff all: the whole session)"
         if not files:
             self.say(f"No file changes {since}" + (f" in {path}." if path else "."), "dim")
             return
-        self.renderer.info(Deferred(lambda: diff_view(files, text, since, self.c.width - 4)))
+        self.renderer.info(Deferred(lambda: diff_view(files, text, since, self.c.width - 4, every=every)))
 
     def replies(self) -> list[str]:
         """What the model said, a reply each, oldest first."""
@@ -3193,24 +3233,85 @@ def discard(d: Path) -> None:
     shutil.rmtree(calltrace.trace_dir(d), ignore_errors=True)
 
 
-def file_changes(snaps: Snapshots, commit: str, path: str = "") -> tuple[list[tuple[str, str, str, str]], str]:
-    """The files that differ between the checkpoint *commit* and now, as (status, path, lines added, lines removed;
-    "-" for a binary file), and the unified diff. *path* narrows both to a file or a folder."""
-    found = snaps.diff(commit, max_chars=10_000_000, path=path)
-    count = lambda f, key: "-" if f["binary"] else str(f[key])
-    return [(f["status"], f["path"], count(f, "added"), count(f, "deleted")) for f in found["files"]], found["patch"]
+def parse_diff_arg(arg: str) -> tuple[bool, bool, str]:
+    """Split /diff arguments into (all, pick, path) while keeping spaces inside path."""
+    every = pick = False
+    rest = arg.strip()
+    while rest:
+        match = re.match(r"^(\S+)(?:[ \t]+(.*))?$", rest)
+        if not match:
+            break
+        head, tail = match.group(1), match.group(2) or ""
+        if head == "all" and not every:
+            every, rest = True, tail
+        elif head == "--pick":
+            pick, rest = True, tail
+        elif head == "--":
+            rest = tail
+            break
+        else:
+            break
+    return every, pick, rest
 
 
-def diff_view(files: list[tuple[str, str, str, str]], text: str, since: str, width: int) -> Any:
-    """The answer to /diff: a line of totals, a row per file, then the diff with added and removed lines shaded."""
-    count = lambda xs: sum(int(x) for x in xs if x.isdigit())                # noqa: E731
-    head = Text(f"{len(files)} file{'s' * (len(files) != 1)} changed {since} · ", style="dim")
-    head.append(f"+{count(f[2] for f in files)}", style="ok")
+def _diff_rows(found: dict[str, Any]) -> list[tuple[str, str, str, str]]:
+    count = lambda f, key: "-" if f["binary"] else str(f[key])               # noqa: E731
+    return [(f["status"], f["path"], count(f, "added"), count(f, "deleted")) for f in found["files"]]
+
+
+def changed_files(snaps: Snapshots, commit: str, path: str = "") -> tuple[list[tuple[str, str, str, str]], str]:
+    """The changed files between *commit* and now without building a patch, plus the snapshot commit."""
+    found = snaps.diff(commit, max_chars=0, path=path)
+    return _diff_rows(found), str(found["to"])
+
+
+def file_changes(snaps: Snapshots, commit: str, path: str = "", *, to: str | None = None,
+                 paths: list[str] | None = None) -> tuple[list[tuple[str, str, str, str]], str]:
+    """The files that differ between the checkpoint *commit* and now (or *to*), as (status, path, lines added,
+    lines removed; "-" for a binary file), and the unified diff. *path* or *paths* narrows both."""
+    found = snaps.diff(commit, to=to, max_chars=10_000_000, path=path, paths=paths)
+    return _diff_rows(found), found["patch"]
+
+
+def _diff_totals(files: list[tuple[str, str, str, str]]) -> tuple[int, int]:
+    added = sum(int(f[2]) for f in files if f[2].isdigit())
+    removed = sum(int(f[3]) for f in files if f[3].isdigit())
+    return added, removed
+
+
+def diff_summary_line(files: list[tuple[str, str, str, str]], since: str, path: str = "") -> str:
+    added, removed = _diff_totals(files)
+    scope = f" in {path}" if path else ""
+    return f"{len(files)} file{'s' * (len(files) != 1)} changed {since}{scope} · +{added} −{removed}"
+
+
+def diff_picker_rows(files: list[tuple[str, str, str, str]]) -> list[tuple[str, str]]:
+    """Rows for the /diff --pick picker: path on the left, status and line counts on the right."""
+    rows: list[tuple[str, str]] = []
+    for status, name, added, removed in files:
+        if not added.isdigit():
+            stats = "binary"
+        else:
+            parts = [*(["+" + added] if added != "0" else []), *(["−" + removed] if removed != "0" else [])]
+            stats = " ".join(parts)
+        rows.append((name, f"{status} · {stats}" if stats else status))
+    return rows
+
+
+def _diff_header(files: list[tuple[str, str, str, str]], since: str, width: int, *, path: str = "",
+                 truncate: bool = True) -> tuple[Text, Table]:
+    added_total, removed_total = _diff_totals(files)
+    scope = f" in {path}" if path else ""
+    head = Text(f"{len(files)} file{'s' * (len(files) != 1)} changed {since}{scope} · ", style="dim")
+    head.append(f"+{added_total}", style="ok")
     head.append(" ")
-    head.append(f"−{count(f[3] for f in files)}", style="err")
+    head.append(f"−{removed_total}", style="err")
     grid = Table.grid(padding=(0, 2))
     grid.add_column(no_wrap=True)
-    grid.add_column(no_wrap=True, overflow="ellipsis", max_width=max(width - 22, 20))
+    if truncate:
+        grid.add_column(no_wrap=True, overflow="ellipsis", max_width=max(width - 22, 20))
+    else:
+        grid.add_column(overflow="fold")
     grid.add_column(justify="right", style="ok", no_wrap=True)
     grid.add_column(justify="right", style="err", no_wrap=True)
     marks = {"A": ("A", "ok"), "D": ("D", "err")}
@@ -3219,6 +3320,22 @@ def diff_view(files: list[tuple[str, str, str, str]], text: str, since: str, wid
         binary = not added.isdigit()
         grid.add_row(Text(mark, style=colour), name, "binary" if binary else f"+{added}" if added != "0" else "",
                      "" if binary or removed == "0" else f"−{removed}")
+    return head, grid
+
+
+def diff_files_view(files: list[tuple[str, str, str, str]], since: str, width: int, *, every: bool = False,
+                    path: str = "") -> Any:
+    """Fallback for /diff --pick outside an interactive terminal: list the changed files and how to inspect one."""
+    head, grid = _diff_header(files, since, width, path=path, truncate=False)
+    cmd = "/diff all PATH" if every else "/diff PATH"
+    note = Text(f"File picker needs a terminal; use {cmd} to inspect one file.", style="dim")
+    return Group(head, grid, Text(""), note)
+
+
+def diff_view(files: list[tuple[str, str, str, str]], text: str, since: str, width: int, *,
+              every: bool = False) -> Any:
+    """The answer to /diff: a line of totals, a row per file, then the diff with added and removed lines shaded."""
+    head, grid = _diff_header(files, since, width)
     body = Text()
     shown = 0
     lines = text.splitlines()
@@ -3232,7 +3349,12 @@ def diff_view(files: list[tuple[str, str, str, str]], text: str, since: str, wid
         shown += 1
         if shown > DIFF_LINES:
             left = sum(1 for rest in lines if rest[:1] in "+- @") - DIFF_LINES
-            body.append(f"… about {max(left, 1)} more lines · /diff PATH shows one file or folder\n", style="dim")
+            if len(files) > 1:
+                prefix = "/diff all" if every else "/diff"
+                body.append(f"… about {max(left, 1)} more lines · {prefix} --pick chooses a file, or {prefix} PATH\n",
+                            style="dim")
+            else:
+                body.append(f"… about {max(left, 1)} more lines\n", style="dim")
             break
         cut = tui.fit(line.expandtabs(4), max(width, 20))
         if line.startswith("@@"):
